@@ -515,6 +515,17 @@
     border-color: rgba(56, 189, 248, 0.6);
     color: #bae6fd;
   }
+  .mini-btn.rec-active {
+    background: rgba(239, 68, 68, 0.24);
+    border-color: rgba(239, 68, 68, 0.78);
+    color: #fca5a5;
+    box-shadow: 0 0 14px rgba(239, 68, 68, 0.3);
+  }
+  .mini-btn:disabled {
+    opacity: 0.38;
+    cursor: not-allowed;
+    pointer-events: none;
+  }
 
   .paddle-row {
     display: grid;
@@ -1036,6 +1047,9 @@
       <span class="card-label">Vehicle Mount &amp; Sensor Setup</span>
       <div class="toggle-row">
         <button id="autoZeroBtn" type="button" class="mini-btn active" title="Adaptive grade/drift zeroing for real accelerometer">Anti-Drift</button>
+        <button id="recLogBtn" type="button" class="mini-btn" title="Record raw accelerometer/gyro drive telemetry to CSV">● Rec Log</button>
+        <button id="markLogBtn" type="button" class="mini-btn cyan" disabled title="Drop a timestamped event marker in the active log">Mark</button>
+        <button id="exportLogBtn" type="button" class="mini-btn" disabled title="Download recorded raw sensor telemetry CSV">Export CSV</button>
       </div>
       <div class="sensor-readout" id="sensorReadout">
         Mount Tilt: <strong>--</strong> &middot; Front: <strong>0° ▲</strong><br>
@@ -1798,10 +1812,39 @@
       this.biasLon = 0; this.biasLat = 0;
       this.lonMs2 = 0;
       this.latMs2 = 0;
+      this.lastRawLon = 0;
+      this.lastRawLat = 0;
+      this.lastRawVert = 0;
       this.lastRaw = { x: 0, y: 0, z: 0 };
+      this.lastAl = null;
+      this.lastRr = null;
+      this.lastInterval = 0;
+      this.hz = 0;
       this.lastEventTime = 0;
+      this.onSample = null;
+
+      // Optional read-only Generic Sensor API probe (Android Chrome comparison)
+      this.gsSensor = null;
+      this.lastGs = null;
 
       this._onMotion = this._onMotion.bind(this);
+    }
+
+    _startGenericSensorProbe() {
+      if (this.gsSensor) return;
+      try {
+        if ('LinearAccelerationSensor' in window) {
+          const s = new LinearAccelerationSensor({ frequency: 60 });
+          s.addEventListener('reading', () => {
+            this.lastGs = { x: s.x, y: s.y, z: s.z };
+          });
+          s.addEventListener('error', () => { this.gsSensor = null; });
+          s.start();
+          this.gsSensor = s;
+        }
+      } catch (_) {
+        this.gsSensor = null;
+      }
     }
 
     async requestPermissionAndStart() {
@@ -1824,6 +1867,7 @@
       if (!this.active) {
         window.addEventListener('devicemotion', this._onMotion, { passive: true });
         this.active = true;
+        this._startGenericSensorProbe();
       }
       return { ok: true };
     }
@@ -1965,14 +2009,36 @@
       const gz = ag.z || 0;
       if (Math.abs(gx) + Math.abs(gy) + Math.abs(gz) < 0.01) return;
 
+      const now = performance.now();
+      if (this.lastEventTime > 0) {
+        const dtMs = now - this.lastEventTime;
+        if (dtMs > 1 && dtMs < 1000) {
+          const instHz = 1000 / dtMs;
+          this.hz = this.hz > 0 ? this.hz * 0.9 + instHz * 0.1 : instHz;
+        }
+      }
       this.hasData = true;
       this.sampleCount++;
-      this.lastEventTime = performance.now();
+      this.lastEventTime = now;
+      this.lastInterval = typeof ev.interval === 'number' ? ev.interval : 0;
       this.lastRaw = { x: gx, y: gy, z: gz };
+      this.lastAl = (al && (al.x !== null || al.y !== null || al.z !== null))
+        ? { x: al.x, y: al.y, z: al.z }
+        : null;
+      const rr = ev.rotationRate;
+      this.lastRr = (rr && (rr.alpha !== null || rr.beta !== null || rr.gamma !== null))
+        ? { a: rr.alpha, b: rr.beta, g: rr.gamma }
+        : null;
 
       if (this.calibrating) {
         this.calibSamples.push({ x: gx, y: gy, z: gz });
-        if (performance.now() - this.calibStart >= this.calibDurationMs) {
+        if (this.onSample) {
+          this.onSample({
+            now, iv: this.lastInterval, ag: this.lastRaw, al: this.lastAl, rr: this.lastRr, gs: this.lastGs,
+            rawLon: 0, rawLat: 0, rawVert: 0, biasLon: 0, biasLat: 0, filtLon: 0, filtLat: 0, tag: 'CALIB'
+          });
+        }
+        if (now - this.calibStart >= this.calibDurationMs) {
           this._finishCalibration();
         }
         return;
@@ -2002,6 +2068,10 @@
       // Project 3D linear acceleration onto calibrated horizontal car frame (rejects vertical road bumps!)
       let rawLon = ax * this.f.x + ay * this.f.y + az * this.f.z;
       let rawLat = ax * this.r.x + ay * this.r.y + az * this.r.z;
+      const rawVert = ax * this.u.x + ay * this.u.y + az * this.u.z;
+      this.lastRawLon = rawLon;
+      this.lastRawLat = rawLat;
+      this.lastRawVert = rawVert;
 
       // Clamp extreme pothole shock spikes before filtering
       rawLon = Math.max(-18, Math.min(18, rawLon));
@@ -2034,6 +2104,14 @@
       // Soft-knee deadzone (0.26 m/s^2 ≈ 0.026 G) for rock-steady idle at traffic lights
       this.lonMs2 = this._softDeadzone(this.lp2Lon, 0.26);
       this.latMs2 = this._softDeadzone(this.lp2Lat, 0.22);
+
+      if (this.onSample) {
+        this.onSample({
+          now, iv: this.lastInterval, ag: this.lastRaw, al: this.lastAl, rr: this.lastRr, gs: this.lastGs,
+          rawLon, rawLat, rawVert, biasLon: this.biasLon, biasLat: this.biasLat,
+          filtLon: this.lonMs2, filtLat: this.latMs2, tag: ''
+        });
+      }
     }
 
     _softDeadzone(v, dz) {
@@ -3153,6 +3231,7 @@
         el('calibrateLabel').textContent = `Calibrated ${sensor.tiltDeg}°`;
         peakG = 0;
         physics.zeroSpeed();
+        if (driveLog.recording) driveLog.pendingTag = 'CALIB_DONE';
         closeCalibModal();
         showToast(`Calibrated · ${sensor.tiltDeg}° tilt · Front ${sensor.frontHeadingDeg}° ${headingArrowSymbol(sensor.frontHeadingDeg)}`);
       } else {
@@ -3345,6 +3424,182 @@
     showToast(sensor.autoZero ? 'Anti-drift hill/bias tracking enabled' : 'Raw uncompensated accelerometer');
   });
 
+  // ---- Raw Drive Sensor Logger (CSV Export for Real-World Debugging) ----
+  const driveLog = {
+    recording: false,
+    startTime: 0,
+    startedIso: '',
+    maxRows: 120000,
+    markerSeq: 0,
+    pendingTag: '',
+    rows: [],
+    meta: {}
+  };
+
+  function captureLogMeta() {
+    const scr = window.screen || {};
+    const ori = scr.orientation || {};
+    return {
+      started_utc: driveLog.startedIso,
+      ua: navigator.userAgent,
+      screen: `${scr.width || 0}x${scr.height || 0}`,
+      dpr: window.devicePixelRatio || 1,
+      orientation_angle: typeof ori.angle === 'number' ? ori.angle : (typeof window.orientation === 'number' ? window.orientation : 0),
+      orientation_type: ori.type || '',
+      apis: {
+        DeviceMotionEvent: typeof DeviceMotionEvent !== 'undefined',
+        Accelerometer: 'Accelerometer' in window,
+        LinearAccelerationSensor: 'LinearAccelerationSensor' in window,
+        GravitySensor: 'GravitySensor' in window
+      },
+      calib: {
+        calibrated: sensor.calibrated,
+        sign: sensor.sign,
+        tiltDeg: sensor.tiltDeg,
+        frontHeadingDeg: sensor.frontHeadingDeg,
+        useOsLinear: sensor.useOsLinear,
+        autoZero: sensor.autoZero,
+        sensitivity,
+        g0: sensor.g0,
+        u: sensor.u,
+        f0: sensor.f0,
+        r0: sensor.r0,
+        f: sensor.f,
+        r: sensor.r
+      }
+    };
+  }
+
+  sensor.onSample = (s) => {
+    if (!driveLog.recording) return;
+    if (driveLog.rows.length >= driveLog.maxRows) {
+      stopLogRecording();
+      showToast('Log reached 120,000 samples — stopped automatically', 3200);
+      return;
+    }
+    const tMs = s.now - driveLog.startTime;
+    const tag = driveLog.pendingTag || s.tag || '';
+    driveLog.pendingTag = '';
+    driveLog.rows.push([
+      tMs.toFixed(1),
+      s.iv ? s.iv.toFixed(2) : '',
+      s.ag.x.toFixed(4), s.ag.y.toFixed(4), s.ag.z.toFixed(4),
+      s.al && s.al.x !== null ? s.al.x.toFixed(4) : '',
+      s.al && s.al.y !== null ? s.al.y.toFixed(4) : '',
+      s.al && s.al.z !== null ? s.al.z.toFixed(4) : '',
+      s.rr && s.rr.a !== null ? s.rr.a.toFixed(3) : '',
+      s.rr && s.rr.b !== null ? s.rr.b.toFixed(3) : '',
+      s.rr && s.rr.g !== null ? s.rr.g.toFixed(3) : '',
+      s.gs ? s.gs.x.toFixed(4) : '',
+      s.gs ? s.gs.y.toFixed(4) : '',
+      s.gs ? s.gs.z.toFixed(4) : '',
+      s.rawLon.toFixed(4), s.rawLat.toFixed(4), s.rawVert.toFixed(4),
+      s.biasLon.toFixed(4), s.biasLat.toFixed(4),
+      s.filtLon.toFixed(4), s.filtLat.toFixed(4),
+      (physics.speedMs * 3.6).toFixed(2),
+      Math.round(physics.rpm),
+      physics.gear,
+      physics.load.toFixed(3),
+      tag
+    ]);
+  };
+
+  function updateLogButtons() {
+    const recBtn = el('recLogBtn');
+    const markBtn = el('markLogBtn');
+    const expBtn = el('exportLogBtn');
+    if (driveLog.recording) {
+      const secs = Math.floor((performance.now() - driveLog.startTime) / 1000);
+      recBtn.classList.add('rec-active');
+      recBtn.textContent = `■ Stop (${secs}s · ${driveLog.rows.length})`;
+      markBtn.disabled = false;
+      expBtn.disabled = driveLog.rows.length === 0;
+    } else {
+      recBtn.classList.remove('rec-active');
+      recBtn.textContent = '● Rec Log';
+      markBtn.disabled = true;
+      expBtn.disabled = driveLog.rows.length === 0;
+    }
+  }
+
+  async function startLogRecording() {
+    const perm = await sensor.requestPermissionAndStart();
+    if (!perm.ok) {
+      showToast(`Cannot record: ${perm.reason}`, 3400);
+      return;
+    }
+    driveLog.rows = [];
+    driveLog.markerSeq = 0;
+    driveLog.pendingTag = 'REC_START';
+    driveLog.startTime = performance.now();
+    driveLog.startedIso = new Date().toISOString();
+    driveLog.meta = captureLogMeta();
+    driveLog.recording = true;
+    requestWakeLock();
+    updateLogButtons();
+    showToast('Recording raw sensor telemetry — drive & tap Stop to export CSV', 3000);
+  }
+
+  function stopLogRecording() {
+    if (!driveLog.recording) return;
+    driveLog.recording = false;
+    driveLog.meta = captureLogMeta(); // refresh final calibration snapshot
+    if (physics.state !== 'running') releaseWakeLock();
+    updateLogButtons();
+    showToast(`Stopped log: ${driveLog.rows.length} samples ready to Export CSV`, 3000);
+  }
+
+  el('recLogBtn').addEventListener('click', () => {
+    if (driveLog.recording) stopLogRecording();
+    else startLogRecording();
+  });
+
+  el('markLogBtn').addEventListener('click', () => {
+    if (!driveLog.recording) return;
+    driveLog.markerSeq++;
+    driveLog.pendingTag = `MARK_${driveLog.markerSeq}`;
+    showToast(`Dropped marker #${driveLog.markerSeq}`, 1400);
+  });
+
+  el('exportLogBtn').addEventListener('click', async () => {
+    if (driveLog.rows.length === 0) {
+      showToast('No sensor samples recorded yet');
+      return;
+    }
+    const meta = captureLogMeta();
+    const headerLines = [
+      `# v8-engine-simulator raw drive log`,
+      `# meta=${JSON.stringify(meta)}`,
+      `t_ms,interval_ms,ag_x,ag_y,ag_z,al_x,al_y,al_z,rr_a,rr_b,rr_g,gs_x,gs_y,gs_z,raw_lon,raw_lat,raw_vert,bias_lon,bias_lat,filt_lon,filt_lat,speed_kmh,rpm,gear,load,tag`
+    ];
+    const csvText = headerLines.join('\n') + '\n' + driveLog.rows.map((r) => r.join(',')).join('\n') + '\n';
+    const tsStamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filename = `v8-drive-log-${tsStamp}.csv`;
+    const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
+
+    // Try native mobile share sheet first if supported, else direct download
+    try {
+      const file = new File([blob], filename, { type: 'text/csv' });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: 'V8 Simulator Raw Sensor Log' });
+        showToast(`Shared ${filename} (${driveLog.rows.length} rows)`);
+        return;
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+    }
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    showToast(`Downloaded ${filename} (${driveLog.rows.length} rows)`, 3200);
+  });
+
   // ---- Virtual Joystick Pointer / Touch Controls ----
   const gpadCanvas = el('gpadCanvas');
   function updateStickFromPointer(clientX, clientY) {
@@ -3497,16 +3752,26 @@
       badge.textContent = physics.badgeText;
       badge.className = 'physics-badge' + (physics.badgeClass ? ` ${physics.badgeClass}` : '');
 
-      // Sensor diagnostic readout
+      // Sensor diagnostic readout + recording status
+      if (driveLog.recording) updateLogButtons();
       if (inputMode === 'sensor') {
-        const src = sensor.hasData ? (sensor.useOsLinear ? 'OS Gyro-Fused' : '3D Gravity-Sub') : 'Waiting for sensor';
+        const src = sensor.hasData ? (sensor.useOsLinear ? 'OS Linear' : 'Gravity-Sub') : 'Waiting';
         const tilt = sensor.calibrated ? `${sensor.tiltDeg}°` : '--';
         const fwdStr = `${sensor.frontHeadingDeg}° ${headingArrowSymbol(sensor.frontHeadingDeg)}`;
-        const basisStr = sensor.calibrated
-          ? `f=(${sensor.f.x.toFixed(2)},${sensor.f.y.toFixed(2)},${sensor.f.z.toFixed(2)}) · ${src}`
-          : 'Tap Calibrate while stopped on level ground';
+        const hzStr = sensor.hasData ? `${Math.round(sensor.hz)}Hz` : '--';
+        const agStr = sensor.hasData
+          ? `(${sensor.lastRaw.x.toFixed(1)}, ${sensor.lastRaw.y.toFixed(1)}, ${sensor.lastRaw.z.toFixed(1)})`
+          : '--';
+        const alStr = sensor.lastAl && sensor.lastAl.x !== null
+          ? `(${sensor.lastAl.x.toFixed(2)}, ${sensor.lastAl.y.toFixed(2)}, ${sensor.lastAl.z.toFixed(2)})`
+          : 'null';
+        const projStr = sensor.calibrated
+          ? `lon=${sensor.lastRawLon.toFixed(2)} filt=${sensor.lonMs2.toFixed(2)} m/s²`
+          : 'Tap Calibrate while stopped';
         el('sensorReadout').innerHTML =
-          `Mount Tilt: <strong>${tilt}</strong> &middot; Front: <strong>${fwdStr}</strong><br>Basis: <strong>${basisStr}</strong>`;
+          `Tilt: <strong>${tilt}</strong> &middot; Front: <strong>${fwdStr}</strong> &middot; <strong>${hzStr}</strong> (${src})<br>` +
+          `ag: <strong>${agStr}</strong> &middot; al: <strong>${alStr}</strong><br>` +
+          `Proj: <strong>${projStr}</strong>`;
       } else {
         el('sensorReadout').innerHTML =
           `Mode: <strong>Virtual Stick</strong> &middot; Limiter: <strong>${currentPreset.vMaxKmh} km/h / ${currentPreset.redlineRpm} RPM</strong><br>` +
