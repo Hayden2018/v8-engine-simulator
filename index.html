@@ -1031,8 +1031,8 @@
         <input id="volSlider" type="range" min="0" max="100" value="80">
       </div>
       <div class="slider-row">
-        <div class="slider-head"><span>G-Force Sensitivity</span><span id="sensVal">1.15x</span></div>
-        <input id="sensSlider" type="range" min="50" max="240" value="115">
+        <div class="slider-head"><span>G-Force Sensitivity</span><span id="sensVal">1.25x</span></div>
+        <input id="sensSlider" type="range" min="50" max="240" value="125">
       </div>
       <div class="toggle-row">
         <div class="segmented" aria-label="Speaker EQ">
@@ -1078,6 +1078,9 @@
       <button type="button" data-deg="90">▶ 90°</button>
       <button type="button" data-deg="180">▼ 180°</button>
       <button type="button" data-deg="270">◀ 270°</button>
+    </div>
+    <div class="sensor-readout" id="modalMountStatus" style="text-align:center;">
+      Place phone on mount &middot; waiting for steady gravity reading
     </div>
     <div class="modal-actions">
       <button id="lockCalibBtn" type="button" class="btn-calibrate">
@@ -1806,12 +1809,29 @@
       this.calibSamples = [];
       this.calibCallback = null;
 
-      // Filtered car-frame acceleration (m/s^2)
+      // Filtered car-frame acceleration (m/s^2) & multi-sensor fusion states
       this.lp1Lon = 0; this.lp2Lon = 0;
       this.lp1Lat = 0; this.lp2Lat = 0;
-      this.biasLon = 0; this.biasLat = 0;
-      this.lonMs2 = 0;
+      this.lpVer = 0;
+      this.vibRms = 0;
+      this.rrEma = 0;
+      this.biasLon = 0; this.biasLat = 0; // slow road-grade / slope observer
+      this.lonMs2 = 0;                    // grade-compensated kinematic accel (for speed)
+      this.loadLonMs2 = 0;                // specific force keeping hill load (for V8 throttle)
       this.latMs2 = 0;
+      this.vCornerMs = null;              // direct physical speed |a_lat| / |omega| during turns
+      this.stillSec = 0;
+      this.movingSec = 0;
+      this.isStill = true;
+      this.liveTiltDeg = 0;
+      this.liveSteady = false;
+
+      // Smart stillness auto-calibration & pickup/re-placement self-healing
+      this.autoCalibBuf = [];
+      this.handlingSec = 0;
+      this.needsRelevel = false;
+      this.onAutoRelevel = null;
+
       this.lastRawLon = 0;
       this.lastRawLat = 0;
       this.lastRawVert = 0;
@@ -1884,6 +1904,8 @@
       this.calibStart = performance.now();
       this.calibSamples = [];
       this.calibCallback = onComplete;
+      this.autoCalibBuf = [];
+      this.needsRelevel = false;
       this.biasLon = 0;
       this.biasLat = 0;
       this.lp1Lon = 0; this.lp2Lon = 0;
@@ -2010,9 +2032,11 @@
       if (Math.abs(gx) + Math.abs(gy) + Math.abs(gz) < 0.01) return;
 
       const now = performance.now();
+      let dt = 0.0167;
       if (this.lastEventTime > 0) {
         const dtMs = now - this.lastEventTime;
         if (dtMs > 1 && dtMs < 1000) {
+          dt = Math.max(0.004, Math.min(0.05, dtMs / 1000));
           const instHz = 1000 / dtMs;
           this.hz = this.hz > 0 ? this.hz * 0.9 + instHz * 0.1 : instHz;
         }
@@ -2021,13 +2045,27 @@
       this.sampleCount++;
       this.lastEventTime = now;
       this.lastInterval = typeof ev.interval === 'number' ? ev.interval : 0;
-      this.lastRaw = { x: gx, y: gy, z: gz };
-      this.lastAl = (al && (al.x !== null || al.y !== null || al.z !== null))
-        ? { x: al.x, y: al.y, z: al.z }
-        : null;
+
+      // Track total gyro rate magnitude (axis-permutation invariant across Android Chrome & iOS Safari!)
       const rr = ev.rotationRate;
       this.lastRr = (rr && (rr.alpha !== null || rr.beta !== null || rr.gamma !== null))
         ? { a: rr.alpha, b: rr.beta, g: rr.gamma }
+        : null;
+      const rrMag = this.lastRr
+        ? Math.hypot(this.lastRr.a || 0, this.lastRr.b || 0, this.lastRr.g || 0)
+        : 0;
+      this.rrEma += (rrMag - this.rrEma) * (1 - Math.exp(-dt / 0.22));
+
+      // Live mount tilt & stability estimate (even before calibration, for modal indicator!)
+      const gMagNow = Math.hypot(gx, gy, gz) || 9.81;
+      const tmpSign = (gz < -1.0 || (Math.abs(gz) <= 1.0 && gy < -1.0)) ? -1 : 1;
+      this.liveTiltDeg = Math.round(Math.acos(Math.max(-1, Math.min(1, (tmpSign * gz) / gMagNow))) * (180 / Math.PI));
+      const dAg = Math.hypot(gx - this.lastRaw.x, gy - this.lastRaw.y, gz - this.lastRaw.z);
+      this.liveSteady = (rrMag < 2.2 && dAg < 0.25 && Math.abs(gMagNow - 9.81) < 0.8);
+
+      this.lastRaw = { x: gx, y: gy, z: gz };
+      this.lastAl = (al && (al.x !== null || al.y !== null || al.z !== null))
+        ? { x: al.x, y: al.y, z: al.z }
         : null;
 
       if (this.calibrating) {
@@ -2044,28 +2082,67 @@
         return;
       }
 
-      // Auto-calibrate silently on first sample if user starts before tapping Calibrate
-      if (!this.calibrated) {
-        this.calibSamples = [{ x: gx, y: gy, z: gz }, { x: gx, y: gy, z: gz }, { x: gx, y: gy, z: gz }];
-        this._finishCalibration();
-      }
-
-      // Prefer OS gyro-compensated linear acceleration when genuinely non-null & non-zero
-      let ax, ay, az;
-      const hasLinear = al && al.x !== null && al.y !== null && al.z !== null &&
-                        (Math.abs(al.x) + Math.abs(al.y) + Math.abs(al.z) > 0.0001 || this.useOsLinear);
-      if (hasLinear) {
-        this.useOsLinear = true;
-        ax = this.sign * (al.x || 0);
-        ay = this.sign * (al.y || 0);
-        az = this.sign * (al.z || 0);
+      // Detect phone being picked up & handled (>45 deg/s rotation) so we self-heal once placed back on mount
+      if (rrMag > 45) {
+        this.handlingSec += dt;
+        if (this.handlingSec > 0.25 && this.calibrated) {
+          this.needsRelevel = true;
+          this.autoCalibBuf = [];
+        }
       } else {
-        ax = this.sign * (gx - this.g0.x);
-        ay = this.sign * (gy - this.g0.y);
-        az = this.sign * (gz - this.g0.z);
+        this.handlingSec = Math.max(0, this.handlingSec - dt * 0.5);
       }
 
-      // Project 3D linear acceleration onto calibrated horizontal car frame (rejects vertical road bumps!)
+      // Smart Auto-Calibration & Pickup/Re-Placement Self-Healing:
+      // 1) Never lock g0 while phone is being waved in hand (rrEma > 12 deg/s)
+      // 2) If uncalibrated and car is already moving on mount, lock a 1.2s averaged provisional gravity
+      //    and automatically refine it at the first true standstill!
+      // 3) If picked up (>45 deg/s) and placed back down still, silently re-level gravity!
+      if (!this.calibrated) {
+        if (this.rrEma < 10.0 && Math.abs(gMagNow - 9.81) < 2.2) {
+          this.autoCalibBuf.push({ x: gx, y: gy, z: gz });
+          const isTrulyStill = (this.rrEma < 1.2 && dAg < 0.16);
+          const reqSamples = isTrulyStill ? 32 : 75; // 0.55s if stopped, 1.25s if already driving
+          if (this.autoCalibBuf.length >= reqSamples) {
+            this.calibSamples = this.autoCalibBuf;
+            this.autoCalibBuf = [];
+            this.needsRelevel = !isTrulyStill; // refine to exact stationary g0 at next red light!
+            this.calibCallback = null;
+            this._finishCalibration();
+            this.biasLon = 0; this.biasLat = 0;
+            this.lp1Lon = 0; this.lp2Lon = 0;
+            this.lp1Lat = 0; this.lp2Lat = 0;
+            if (this.onAutoRelevel) this.onAutoRelevel(this.tiltDeg, false);
+          }
+        } else {
+          this.autoCalibBuf = [];
+        }
+        if (!this.calibrated) return;
+      } else if (this.needsRelevel) {
+        if (this.rrEma < 1.2 && dAg < 0.16 && Math.abs(gMagNow - 9.81) < 0.7) {
+          this.autoCalibBuf.push({ x: gx, y: gy, z: gz });
+          if (this.autoCalibBuf.length >= 60) {
+            this.calibSamples = this.autoCalibBuf;
+            this.autoCalibBuf = [];
+            this.needsRelevel = false;
+            this.calibCallback = null;
+            this._finishCalibration();
+            this.biasLon = 0; this.biasLat = 0;
+            if (this.onAutoRelevel) this.onAutoRelevel(this.tiltDeg, true);
+          }
+        } else {
+          this.autoCalibBuf = [];
+        }
+      }
+
+      // ALWAYS use raw accelerationIncludingGravity (ag - g0) rather than Android's ev.acceleration (al)!
+      // Real-drive logs proved OS TYPE_LINEAR_ACCELERATION adapts to gravity in ~1s and erases sustained car pulls.
+      this.useOsLinear = false;
+      const ax = this.sign * (gx - this.g0.x);
+      const ay = this.sign * (gy - this.g0.y);
+      const az = this.sign * (gz - this.g0.z);
+
+      // Project 3D specific force onto calibrated horizontal car frame (rejects vertical bumps!)
       let rawLon = ax * this.f.x + ay * this.f.y + az * this.f.z;
       let rawLat = ax * this.r.x + ay * this.r.y + az * this.r.z;
       const rawVert = ax * this.u.x + ay * this.u.y + az * this.u.z;
@@ -2074,36 +2151,68 @@
       this.lastRawVert = rawVert;
 
       // Clamp extreme pothole shock spikes before filtering
-      rawLon = Math.max(-18, Math.min(18, rawLon));
-      rawLat = Math.max(-18, Math.min(18, rawLat));
+      rawLon = Math.max(-16, Math.min(16, rawLon));
+      rawLat = Math.max(-16, Math.min(16, rawLat));
 
-      // Adaptive slow drift / road-grade zero-bias tracking when acceleration is small
-      if (this.autoZero) {
-        if (Math.abs(rawLon - this.biasLon) < 0.75) {
-          this.biasLon += (rawLon - this.biasLon) * 0.004;
-        }
-        if (Math.abs(rawLat - this.biasLat) < 0.75) {
-          this.biasLat += (rawLat - this.biasLat) * 0.006;
-        }
+      // High-pass vertical chassis vibration RMS (cleanly distinguishes stopped <0.095 vs rolling >0.22 m/s^2!)
+      const aHp = 1 - Math.exp(-dt / 0.12);
+      this.lpVer += (rawVert - this.lpVer) * aHp;
+      const verHp = rawVert - this.lpVer;
+      const aVib = 1 - Math.exp(-dt / 0.45);
+      this.vibRms = Math.sqrt(Math.max(0, this.vibRms * this.vibRms * (1 - aVib) + verHp * verHp * aVib));
+
+      // dt-invariant 2nd-order low-pass (~2.2 Hz cutoff) rejects road bumps & Chrome 0.1 m/s^2 quantization noise
+      const aLp = 1 - Math.exp(-dt / 0.085);
+      this.lp1Lon += (rawLon - this.lp1Lon) * aLp;
+      this.lp2Lon += (this.lp1Lon - this.lp2Lon) * aLp;
+      this.lp1Lat += (rawLat - this.lp1Lat) * aLp;
+      this.lp2Lat += (this.lp1Lat - this.lp2Lat) * aLp;
+
+      // Standstill ZUPT (Zero-Velocity Update) detector
+      const stillNow = (this.vibRms < 0.095 && this.rrEma < 0.95 && Math.abs(this.lp2Lon - this.biasLon) < 0.35);
+      if (stillNow) {
+        this.stillSec += dt;
+        this.movingSec = Math.max(0, this.movingSec - dt * 2.0);
+      } else {
+        this.stillSec = 0;
+        this.movingSec += dt;
+      }
+      this.isStill = this.stillSec > 0.55;
+
+      // Slow road-grade / slope observer:
+      // - At a red light (stillSec > 0.6s): quickly zeroes to resting road slope/camber
+      // - While driving (if Anti-Drift ON): slow 12s tracker adapts to mountain hills without eating 5s launches!
+      if (this.stillSec > 0.6) {
+        const aStop = 1 - Math.exp(-dt / 0.8);
+        this.biasLon += (this.lp2Lon - this.biasLon) * aStop;
+        this.biasLat += (this.lp2Lat - this.biasLat) * aStop;
+      } else if (this.autoZero) {
+        const errLon = Math.max(-1.2, Math.min(1.2, this.lp2Lon - this.biasLon));
+        this.biasLon += errLon * (1 - Math.exp(-dt / 12.0));
+        const errLat = Math.max(-1.2, Math.min(1.2, this.lp2Lat - this.biasLat));
+        this.biasLat += errLat * (1 - Math.exp(-dt / 14.0));
       } else {
         this.biasLon = 0;
         this.biasLat = 0;
       }
 
-      const adjLon = rawLon - this.biasLon;
-      const adjLat = rawLat - this.biasLat;
+      // Kinematic accel (grade-subtracted for drift-free speed integration) with tight 0.12 m/s^2 deadzone
+      const kinLon = this.lp2Lon - this.biasLon;
+      this.lonMs2 = this._softDeadzone(kinLon, 0.12);
 
-      // 2nd-order cascaded low-pass (~3.8 Hz cutoff) rejects chassis vibration while keeping crisp throttle tip-in
-      const alpha = 0.24;
-      this.lp1Lon += (adjLon - this.lp1Lon) * alpha;
-      this.lp2Lon += (this.lp1Lon - this.lp2Lon) * alpha;
+      // Specific force for Engine Load: retains 65% of uphill/downhill road grade for authentic hill climb & engine brake!
+      this.loadLonMs2 = this.lp2Lon - this.biasLon * 0.35;
 
-      this.lp1Lat += (adjLat - this.lp1Lat) * alpha;
-      this.lp2Lat += (this.lp1Lat - this.lp2Lat) * alpha;
+      const latClean = this.lp2Lat - this.biasLat * 0.50;
+      this.latMs2 = this._softDeadzone(latClean, 0.14);
 
-      // Soft-knee deadzone (0.26 m/s^2 ≈ 0.026 G) for rock-steady idle at traffic lights
-      this.lonMs2 = this._softDeadzone(this.lp2Lon, 0.26);
-      this.latMs2 = this._softDeadzone(this.lp2Lat, 0.22);
+      // Direct physical cornering speed measurement: v = |a_lat| / |omega_rad| (drift-free!)
+      if (!this.isStill && this.rrEma > 6.5 && Math.abs(latClean) > 0.75) {
+        const vEst = Math.abs(latClean) / (this.rrEma * Math.PI / 180);
+        this.vCornerMs = (vEst > 2.0 && vEst < 42.0) ? vEst : null;
+      } else {
+        this.vCornerMs = null;
+      }
 
       if (this.onSample) {
         this.onSample({
@@ -2244,7 +2353,7 @@
       return Math.max(0.45, Math.min(1.02, curve));
     }
 
-    step(dt, rawLonG, rawLatG, sensitivity, isSensorMode) {
+    step(dt, rawLonG, rawLatG, sensitivity, isSensorMode, sensorFusion = null) {
       dt = Math.min(0.05, Math.max(0.001, dt));
       const p = this.preset;
       const G = 9.80665;
@@ -2314,9 +2423,12 @@
       // Clamp G inputs to physically achievable street/track tire grip envelope
       const lonG = Math.max(-1.25, Math.min(1.18, rawLonG * sensitivity));
       const latG = Math.max(-1.25, Math.min(1.25, rawLatG * sensitivity));
+      const loadLonG = (isSensorMode && sensorFusion)
+        ? Math.max(-1.25, Math.min(1.18, sensorFusion.loadLonG * sensitivity))
+        : lonG;
       const lonMs2 = lonG * G;
-      const jerkG = (lonG - this.prevLonG) / dt;
-      this.prevLonG = lonG;
+      const jerkG = (loadLonG - this.prevLonG) / dt;
+      this.prevLonG = loadLonG;
 
       if (this.shiftCooldown > 0) this.shiftCooldown -= dt;
       if (this.shiftTimer > 0) this.shiftTimer -= dt;
@@ -2330,61 +2442,88 @@
       const maxPowerW = p.peakPowerHp * 745.7;
 
       // Maximum physically achievable forward acceleration at current speed (power & traction bounded!)
-      // Prevents physically impossible indefinite acceleration (e.g. holding joystick +1.0G forever!)
       const maxWheelForce = Math.min(p.massKg * 1.15 * G, maxPowerW / Math.max(this.speedMs, 9.5));
       const netMaxForce = Math.max(0, maxWheelForce - fDrag - fRoll);
       const physMaxAccelMs2 = netMaxForce / p.massKg;
 
-      // 2) Speed Integration with Physics Ceiling & Realistic Coasting/Braking
-      let effectiveAccelMs2 = lonMs2;
-      if (lonMs2 > 0) {
-        this.idleHoldTimer = 0;
-        // Smooth asymptotic cap near physical top speed & power envelope
-        const topSpeedFade = Math.max(0, Math.min(1, (vTopMs - this.speedMs) / 14));
-        effectiveAccelMs2 = Math.min(lonMs2, physMaxAccelMs2) * topSpeedFade;
-        // Only flag AERO TOP SPEED once the vehicle is genuinely near its aerodynamic speed ceiling
-        if (this.speedMs >= vTopMs * 0.955 || (this.gear === p.gears.length && physMaxAccelMs2 < 0.28)) {
-          this.aeroLimited = true;
-        }
-        if (this.speedMs >= vTopMs - 0.25) {
-          this.aeroLimited = true;
-          effectiveAccelMs2 = Math.min(effectiveAccelMs2, 0);
-        }
-      } else if (lonMs2 < -0.15) {
-        this.idleHoldTimer = 0;
-        // Slight braking boost in real sensor mode guarantees stops cleanly reach 0 km/h
-        const brakeScale = isSensorMode ? 1.14 : 1.05;
-        effectiveAccelMs2 = lonMs2 * brakeScale - (fDrag + fRoll) / p.massKg;
-      } else {
-        // Near-zero acceleration: natural coasting drag + smart idle settling at low speed
-        this.idleHoldTimer += dt;
-        const naturalCoast = -(fDrag + fRoll) / p.massKg - 0.12 * (this.rpm / p.redlineRpm);
-        if (isSensorMode) {
-          // Hold cruising speed gently for 1.2s, then softly decay so stopped cars return to idle
-          const settleExtra = this.speedMs < 5.5 && this.idleHoldTimer > 1.2 ? -1.4 : (this.idleHoldTimer > 2.5 ? -0.35 : 0);
-          effectiveAccelMs2 = naturalCoast * 0.55 + settleExtra;
+      // 2) Speed Integration (Multi-Sensor Fusion in Real Car Mode vs Physics-Bounded Integration in Virtual Stick Mode)
+      if (isSensorMode && sensorFusion) {
+        if (sensorFusion.isStill) {
+          // ZUPT: guaranteed smooth return to 0 km/h idle at traffic lights
+          this.speedMs *= Math.exp(-dt / 0.25);
+          if (this.speedMs < 0.15) this.speedMs = 0;
         } else {
-          effectiveAccelMs2 = naturalCoast;
+          // Integrate grade-compensated kinematic acceleration (unscaled by load sensitivity for accurate km/h!)
+          const kinMs2 = rawLonG * G;
+          if (kinMs2 > 0) {
+            const topFade = Math.max(0, Math.min(1, (vTopMs - this.speedMs) / 14));
+            this.speedMs += Math.min(kinMs2 * 1.15, physMaxAccelMs2) * topFade * dt;
+          } else if (kinMs2 < 0) {
+            this.speedMs += kinMs2 * 1.15 * dt;
+          } else {
+            // Very gentle coasting decay on straight cruise
+            this.speedMs *= Math.exp(-dt / 32.0);
+          }
+
+          // Direct physical cornering speed fusion: v = |a_lat| / |omega| kills accumulated drift on every turn!
+          if (sensorFusion.vCornerMs !== null) {
+            this.speedMs += (sensorFusion.vCornerMs - this.speedMs) * (1 - Math.exp(-dt / 0.85));
+          }
+
+          // Road vibration rolling guard: prevents long mountain downhills from falsely collapsing to 0 km/h idle
+          if (sensorFusion.vibRms > 0.22 && sensorFusion.movingSec > 1.2) {
+            const minRollMs = Math.min(11.0, (sensorFusion.vibRms - 0.14) * 14.0);
+            if (this.speedMs < minRollMs) {
+              this.speedMs += (minRollMs - this.speedMs) * (1 - Math.exp(-dt / 1.5));
+            }
+          }
+
+          this.speedMs = Math.max(0, Math.min(vTopMs, this.speedMs));
         }
+      } else {
+        // Virtual Stick mode: full physics-bounded integration
+        let effectiveAccelMs2 = lonMs2;
+        if (lonMs2 > 0) {
+          this.idleHoldTimer = 0;
+          const topSpeedFade = Math.max(0, Math.min(1, (vTopMs - this.speedMs) / 14));
+          effectiveAccelMs2 = Math.min(lonMs2, physMaxAccelMs2) * topSpeedFade;
+          if (this.speedMs >= vTopMs * 0.955 || (this.gear === p.gears.length && physMaxAccelMs2 < 0.28)) {
+            this.aeroLimited = true;
+          }
+          if (this.speedMs >= vTopMs - 0.25) {
+            this.aeroLimited = true;
+            effectiveAccelMs2 = Math.min(effectiveAccelMs2, 0);
+          }
+        } else if (lonMs2 < -0.15) {
+          this.idleHoldTimer = 0;
+          effectiveAccelMs2 = lonMs2 * 1.05 - (fDrag + fRoll) / p.massKg;
+        } else {
+          this.idleHoldTimer += dt;
+          effectiveAccelMs2 = -(fDrag + fRoll) / p.massKg - 0.12 * (this.rpm / p.redlineRpm);
+        }
+        this.speedMs = Math.max(0, Math.min(vTopMs, this.speedMs + effectiveAccelMs2 * dt));
+        if (this.speedMs < 0.08 && lonMs2 <= 0.1) this.speedMs = 0;
       }
 
-      // Apply speed update (never negative, never exceeds top speed)
-      this.speedMs = Math.max(0, Math.min(vTopMs, this.speedMs + effectiveAccelMs2 * dt));
-      if (this.speedMs < 0.08 && lonMs2 <= 0.1) this.speedMs = 0;
-
-      // 3) Compute Engine Load (Throttle Demand) from Requested Tractive Force vs Available Force
-      const reqTractiveForce = p.massKg * Math.max(0, lonMs2) + (this.speedMs > 1 ? (fDrag + fRoll) * 0.7 : 0);
+      // 3) Compute Engine Load (Throttle Demand)
+      const reqTractiveForce = p.massKg * Math.max(0, loadLonG * G) + (this.speedMs > 1 ? (fDrag + fRoll) * 0.7 : 0);
       const gearRatio = p.gears[this.gear - 1] * p.finalDrive;
       const peakEngineTorqueNm = (maxPowerW / ((p.redlineRpm * 0.85) * (2 * Math.PI / 60))) * 1.18;
       const availWheelForce = (peakEngineTorqueNm * this._torqueCurve(this.rpm) * gearRatio * 0.88) / p.wheelRadius;
 
       let targetLoad = Math.max(0, Math.min(1, reqTractiveForce / Math.max(2200, availWheelForce * 0.78)));
-      // Boost perceptual responsiveness on moderate pushes so V8 speaks with authority
-      if (lonG > 0.04) {
+      if (isSensorMode) {
+        // Street-tuned expressive curve: real 0.02G..0.28G city/mountain pulls map richly across 15%..100% throttle!
+        if (loadLonG > 0.015) {
+          targetLoad = Math.max(targetLoad, Math.min(1, Math.pow((loadLonG - 0.015) / 0.26, 0.72)));
+        } else if (this.speedMs > 2.0 && loadLonG > -0.04) {
+          targetLoad = Math.max(targetLoad, 0.06);
+        }
+      } else if (lonG > 0.04) {
         targetLoad = Math.max(targetLoad, Math.min(1, Math.pow(lonG / 0.72, 0.82)));
       }
       // Cornering load adds subtle intake bite
-      if (Math.abs(latG) > 0.25 && this.speedMs > 6) {
+      if (Math.abs(latG) > 0.22 && this.speedMs > 5) {
         targetLoad = Math.min(1, targetLoad + Math.abs(latG) * 0.14);
       }
       // Neutral / stationary rev-blip button (tap or hold to free-rev!)
@@ -2401,30 +2540,31 @@
 
       // 4) Automatic Sport Transmission Logic (Load-Sensitive Shift Map + Corner Hold + Kickdown)
       const wheelRpmNow = this._wheelRpmForGear(this.speedMs, this.gear);
-      const cornerHolding = Math.abs(latG) > 0.38;
+      const cornerHolding = Math.abs(latG) > (isSensorMode ? 0.20 : 0.38);
 
       if (this.autoTrans && this.shiftCooldown <= 0 && this.shiftTimer <= 0) {
-        // Dynamic upshift RPM: gentle cruise shifts early (~2600), WOT screams to redline!
+        // Dynamic upshift RPM: gentle cruise shifts ~2500 RPM, brisk pull holds to 4500-6800 RPM!
         const shiftFloor = p.idleRpm + (p.redlineRpm - p.idleRpm) * 0.28;
         const shiftCeil  = p.redlineRpm - 180;
-        const upshiftRpm = shiftFloor + (shiftCeil - shiftFloor) * Math.pow(Math.max(targetLoad, lonG > 0 ? lonG : 0), 0.72);
+        const upshiftRpm = shiftFloor + (shiftCeil - shiftFloor) * Math.pow(Math.max(targetLoad, loadLonG > 0 ? loadLonG : 0), 0.70);
 
         // Upshift (hold gear mid-corner unless hitting redline!)
         if (this.gear < p.gears.length && wheelRpmNow >= upshiftRpm && (!cornerHolding || wheelRpmNow >= p.redlineRpm - 150)) {
           this._executeShift(this.gear + 1, +1);
         }
-        // Kickdown on hard throttle punch
-        else if (this.gear > 1 && lonG > 0.42 && wheelRpmNow < p.redlineRpm * 0.52) {
+        // Kickdown on brisk throttle punch
+        else if (this.gear > 1 && loadLonG > (isSensorMode ? 0.22 : 0.42) && wheelRpmNow < p.redlineRpm * 0.52) {
           const lowerRpm = this._wheelRpmForGear(this.speedMs, this.gear - 1);
           if (lowerRpm < p.redlineRpm * 0.84) {
             this._executeShift(this.gear - 1, -1);
           }
         }
-        // Rev-matched downshift under braking or low RPM lugging
+        // Rev-matched downshift under regen/braking or low RPM lugging
         else if (this.gear > 1) {
-          const downThresh = lonG < -0.22
-            ? p.idleRpm + (p.redlineRpm - p.idleRpm) * (0.34 + Math.min(0.22, Math.abs(lonG) * 0.28))
-            : p.idleRpm + 950;
+          const brakeThresh = isSensorMode ? -0.09 : -0.22;
+          const downThresh = loadLonG < brakeThresh
+            ? p.idleRpm + (p.redlineRpm - p.idleRpm) * (0.30 + Math.min(0.24, Math.abs(loadLonG) * (isSensorMode ? 0.65 : 0.28)))
+            : p.idleRpm + 920;
           if (wheelRpmNow < downThresh) {
             const lowerRpm = this._wheelRpmForGear(this.speedMs, this.gear - 1);
             if (lowerRpm < p.redlineRpm * 0.88) {
@@ -2486,15 +2626,17 @@
       const boostRate = targetBoost > this.boost ? 4.5 : 8.0;
       this.boost += (targetBoost - this.boost) * (1 - Math.exp(-boostRate * dt));
 
-      // Overrun triggers when lifting off throttle / decelerating above 1850 RPM
-      const liftingOff = (lonG < -0.08 || jerkG < -1.8 || (this.load < 0.14 && this.speedMs > 8));
+      // Overrun triggers when lifting off throttle / decelerating / downhill engine braking above 1850 RPM
+      const liftingOff = isSensorMode
+        ? (loadLonG < -0.045 || jerkG < -1.2 || (this.load < 0.10 && this.speedMs > 6))
+        : (lonG < -0.08 || jerkG < -1.8 || (this.load < 0.14 && this.speedMs > 8));
       const targetOverrun = (liftingOff && this.rpm > 1850)
-        ? Math.min(1, (0.35 + Math.abs(Math.min(0, lonG)) * 0.85) * Math.min(1, (this.rpm - 1700) / 2800))
+        ? Math.min(1, (0.35 + Math.abs(Math.min(0, loadLonG)) * (isSensorMode ? 2.2 : 0.85)) * Math.min(1, (this.rpm - 1700) / 2400))
         : 0;
       this.overrun += (targetOverrun - this.overrun) * (1 - Math.exp(-7.5 * dt));
 
       // Sudden throttle lift-off crackle burst
-      if (jerkG < -2.6 && this.rpm > 2600 && this.load < 0.35) {
+      if (jerkG < (isSensorMode ? -1.4 : -2.6) && this.rpm > 2400 && this.load < 0.35) {
         this.pendingPop = Math.max(this.pendingPop, 0.72);
       }
 
@@ -2917,7 +3059,7 @@
 
   // Settings & telemetry state
   let masterVol = 0.80;
-  let sensitivity = 1.15;
+  let sensitivity = 1.25;
   let eqMode = 0; // 0 = car, 1 = phone
   let crackleEnabled = true;
   let peakG = 0;
@@ -3168,6 +3310,13 @@
       syncHeadingUi();
     });
   });
+
+  sensor.onAutoRelevel = (tiltDeg, wasRelevel) => {
+    el('calibrateBtn').classList.add('calibrated');
+    el('calibrateLabel').textContent = `Calibrated ${tiltDeg}°`;
+    updateStatusPill();
+    showToast(wasRelevel ? `Mount re-leveled automatically (${tiltDeg}°)` : `Auto-calibrated on mount (${tiltDeg}°)`);
+  };
 
   function openCalibModal() {
     pendingHeadingDeg = sensor.frontHeadingDeg;
@@ -3700,16 +3849,25 @@
     // Gather active G-force input
     let curLonG = 0;
     let curLatG = 0;
+    let sensorFusion = null;
     if (inputMode === 'sensor') {
       curLonG = sensor.lonMs2 / 9.80665;
       curLatG = sensor.latMs2 / 9.80665;
+      sensorFusion = {
+        loadLonG: sensor.loadLonMs2 / 9.80665,
+        isStill: sensor.isStill,
+        vCornerMs: sensor.vCornerMs,
+        vibRms: sensor.vibRms,
+        movingSec: sensor.movingSec
+      };
     } else {
       curLonG = stickLonG;
       curLatG = stickLatG;
     }
 
     // Track peak combined G
-    const totalG = Math.hypot(curLonG * sensitivity, curLatG * sensitivity);
+    const displayLonG = (inputMode === 'sensor' && sensorFusion) ? sensorFusion.loadLonG : curLonG;
+    const totalG = Math.hypot(displayLonG * sensitivity, curLatG * sensitivity);
     if (totalG > peakG) peakG = totalG;
 
     // Update calibration bar if calibrating
@@ -3720,7 +3878,7 @@
     }
 
     // Step Vehicle Powertrain Physics
-    const dspParams = physics.step(dt, curLonG, curLatG, sensitivity, inputMode === 'sensor');
+    const dspParams = physics.step(dt, curLonG, curLatG, sensitivity, inputMode === 'sensor', sensorFusion);
     dspParams.volume = masterVol;
     dspParams.crackleEnabled = crackleEnabled;
     dspParams.eqMode = eqMode;
@@ -3728,13 +3886,13 @@
 
     // Render Canvases at 60 FPS
     renderer.drawTachometer(physics, currentPreset);
-    renderer.drawGPad(curLonG * sensitivity, curLatG * sensitivity, inputMode, stickHeld, physics);
+    renderer.drawGPad(displayLonG * sensitivity, curLatG * sensitivity, inputMode, stickHeld, physics);
     renderer.drawScope(audio.scope, physics.state !== 'off');
 
     // Update numeric telemetry at ~20 Hz to keep DOM ultra-light
     if ((uiTextTick++ % 3) === 0) {
       const kmh = Math.round(physics.speedMs * 3.6);
-      const dispLonG = curLonG * sensitivity;
+      const dispLonG = displayLonG * sensitivity;
       const dispLatG = curLatG * sensitivity;
 
       el('valSpeed').textContent = String(kmh);
@@ -3752,26 +3910,36 @@
       badge.textContent = physics.badgeText;
       badge.className = 'physics-badge' + (physics.badgeClass ? ` ${physics.badgeClass}` : '');
 
+      // Live mount stability indicator inside Calibration Modal
+      if (calibModal.classList.contains('open')) {
+        const ms = el('modalMountStatus');
+        if (!sensor.hasData) {
+          ms.innerHTML = 'Place phone on mount &middot; tap <strong>Lock Calibration</strong> to grant sensor access';
+        } else if (sensor.liveSteady) {
+          ms.innerHTML = `Live Mount: <strong style="color:#22c55e;">${sensor.liveTiltDeg}° &middot; STEADY (Ready)</strong>`;
+        } else {
+          ms.innerHTML = `Live Mount: <strong style="color:#f59e0b;">${sensor.liveTiltDeg}° &middot; MOVING — set phone on mount</strong>`;
+        }
+      }
+
       // Sensor diagnostic readout + recording status
       if (driveLog.recording) updateLogButtons();
       if (inputMode === 'sensor') {
-        const src = sensor.hasData ? (sensor.useOsLinear ? 'OS Linear' : 'Gravity-Sub') : 'Waiting';
-        const tilt = sensor.calibrated ? `${sensor.tiltDeg}°` : '--';
+        const tilt = sensor.calibrated ? `${sensor.tiltDeg}°` : `${sensor.liveTiltDeg || '--'}°`;
         const fwdStr = `${sensor.frontHeadingDeg}° ${headingArrowSymbol(sensor.frontHeadingDeg)}`;
         const hzStr = sensor.hasData ? `${Math.round(sensor.hz)}Hz` : '--';
+        const stateTag = !sensor.calibrated
+          ? 'HOLD STILL'
+          : (sensor.isStill ? 'ZUPT IDLE' : (sensor.vCornerMs !== null ? `CORNER ${Math.round(sensor.vCornerMs * 3.6)}km/h` : 'IMU FUSED'));
         const agStr = sensor.hasData
           ? `(${sensor.lastRaw.x.toFixed(1)}, ${sensor.lastRaw.y.toFixed(1)}, ${sensor.lastRaw.z.toFixed(1)})`
           : '--';
-        const alStr = sensor.lastAl && sensor.lastAl.x !== null
-          ? `(${sensor.lastAl.x.toFixed(2)}, ${sensor.lastAl.y.toFixed(2)}, ${sensor.lastAl.z.toFixed(2)})`
-          : 'null';
         const projStr = sensor.calibrated
-          ? `lon=${sensor.lastRawLon.toFixed(2)} filt=${sensor.lonMs2.toFixed(2)} m/s²`
-          : 'Tap Calibrate while stopped';
+          ? `kin=${sensor.lonMs2.toFixed(2)} grd=${sensor.biasLon.toFixed(2)} vib=${sensor.vibRms.toFixed(2)}`
+          : 'Waiting for steady mount';
         el('sensorReadout').innerHTML =
-          `Tilt: <strong>${tilt}</strong> &middot; Front: <strong>${fwdStr}</strong> &middot; <strong>${hzStr}</strong> (${src})<br>` +
-          `ag: <strong>${agStr}</strong> &middot; al: <strong>${alStr}</strong><br>` +
-          `Proj: <strong>${projStr}</strong>`;
+          `Tilt: <strong>${tilt}</strong> &middot; Front: <strong>${fwdStr}</strong> &middot; <strong>${hzStr}</strong> · <strong>${stateTag}</strong><br>` +
+          `ag: <strong>${agStr}</strong> &middot; <strong>${projStr}</strong>`;
       } else {
         el('sensorReadout').innerHTML =
           `Mode: <strong>Virtual Stick</strong> &middot; Limiter: <strong>${currentPreset.vMaxKmh} km/h / ${currentPreset.redlineRpm} RPM</strong><br>` +
